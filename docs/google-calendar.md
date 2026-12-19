@@ -173,7 +173,7 @@ This is the product contract for Google Calendar sync. “Bot / API edit” mean
 | Direction | Behavior |
 |--|--|
 | **import** | One Google series → one task with `rrule` (instances are not expanded). Past DTSTART is advanced to the **next** occurrence → stays `scheduled`. Excluded from autoreschedule; next occurrence / worker republish come from calendar sync when `mru` is set. Worker payload has no RRULE — each publish is a one-shot at current `start_date`. |
-| **export** | One task → one Google event. `rrule` → Recurrence as-is. `cron_expression` only → mapped to RRULE when possible (`0 9 * * *` → `FREQ=DAILY`; weekly/monthly/yearly patterns similarly); unsupported cron → single timed event. Start/end are sent with **`timeZone: UTC`** (DB times are UTC; required by Google for recurring events). Autoreschedule advancing `start_date` **does not** Patch Google (series DTSTART should stay; Google already expands RRULE). |
+| **export** | One task → one Google event. `rrule` → Recurrence as-is. `cron_expression` only → mapped to RRULE when possible (`0 9 * * *` → `FREQ=DAILY`; weekly/monthly/yearly patterns similarly); unsupported cron → single timed event. Start/end are sent with **`timeZone: UTC`** (DB times are UTC; required by Google for recurring events). Autoreschedule advancing `start_date` **does not** Patch Google (series DTSTART should stay; Google already expands RRULE). Deleting the task does **not** wipe history: if an instance has already ended, the series is patched with `UNTIL` at that last finished start (current and future instances drop). A series that has not finished any instance is deleted entirely. |
 | **both** | Same combination. Google series ↔ one GoReminder row with `rrule`. |
 
 **C. Recurring with confirmation** (parent has `rrule`/`cron` + `requires_confirmation=true`; children have `parent_id`)
@@ -181,7 +181,7 @@ This is the product contract for Google Calendar sync. “Bot / API edit” mean
 | Direction | Behavior |
 |--|--|
 | **import** | Same as B: Google has no confirmation tree — import creates a **top-level** task (no auto children). If you later set `requires_confirmation` via API, normal GoReminder parent/child rules apply; that is outside calendar import. |
-| **export** | Only the **parent** is eligible (`ShouldExportTask` skips children). Parent → one Google series (`rrule` or cron→RRULE). Child create/done/autoreschedule **do not** export. Deleting the parent can delete the Google event. |
+| **export** | Only the **parent** is eligible (`ShouldExportTask` skips children). Parent → one Google series (`rrule` or cron→RRULE). Child create/done/autoreschedule **do not** export. Deleting the parent truncates the Google series the same way as a recurring task (past instances stay; current and future go). |
 | **both** | Parent syncs both ways as in B; children remain GoReminder-only. |
 
 #### Cross-cutting rules
@@ -220,7 +220,7 @@ Export outbox runs only when `notifyCalendarExport` fires **and** a matching `ex
 | Action / field | Enqueues calendar export? | What changes in Google (if enqueued) |
 |--|--|--|
 | **Create** task | yes (`created`) | CreateEvent |
-| **Delete** task (`DeleteTask`) | yes (`deleted`) | DeleteEvent (after soft-delete: via sync link — task row is already `deleted_at`) |
+| **Delete** task (`DeleteTask`) | yes (`deleted`) | One-shot, or a series with no finished instance: DeleteEvent. Recurring series with a finished instance: Patch `UNTIL` so past instances stay and the current and future ones go. Then the sync link is removed (task row is already `deleted_at`). The same rule applies when a task leaves a group-scoped export binding |
 | **PUT** `title`, `description` | yes (`updated`) | Patch summary / description |
 | **PUT** `start_date` | yes | Patch event start/end |
 | **PUT** `finish_date` | yes | May change event **duration** (end = start + duration; if `finish_date` > start it is used as duration hint) — not “completion” in Google |

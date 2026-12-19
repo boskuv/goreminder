@@ -186,6 +186,51 @@ func TestBuildExportEvent(t *testing.T) {
 	assert.Equal(t, "77", ev.ExtendedProperties[googlecalendar.PrivateExtendedPropertyTaskID])
 }
 
+func TestTruncateRecurrenceKeepingPast(t *testing.T) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	end := start.Add(30 * time.Minute)
+
+	t.Run("keeps last finished and drops the rest", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+		got, ok := TruncateRecurrenceKeepingPast(
+			[]string{"RRULE:FREQ=DAILY;COUNT=40", "EXDATE:20261203T090000Z"},
+			start, end, now, false,
+		)
+		require.True(t, ok)
+		require.Len(t, got, 2)
+		assert.Equal(t, "RRULE:FREQ=DAILY;UNTIL=20261210T090000Z", got[0])
+		assert.Equal(t, "EXDATE:20261203T090000Z", got[1])
+		assert.NotContains(t, got[0], "COUNT")
+	})
+
+	t.Run("in progress instance is not kept", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 9, 15, 0, 0, time.UTC)
+		got, ok := TruncateRecurrenceKeepingPast([]string{"RRULE:FREQ=DAILY"}, start, end, now, false)
+		require.True(t, ok)
+		assert.Equal(t, "RRULE:FREQ=DAILY;UNTIL=20261209T090000Z", got[0])
+	})
+
+	t.Run("nothing finished yet", func(t *testing.T) {
+		now := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
+		_, ok := TruncateRecurrenceKeepingPast([]string{"RRULE:FREQ=DAILY"}, start, end, now, false)
+		assert.False(t, ok)
+	})
+
+	t.Run("one shot", func(t *testing.T) {
+		_, ok := TruncateRecurrenceKeepingPast(nil, start, end, start.Add(time.Hour), false)
+		assert.False(t, ok)
+	})
+
+	t.Run("all day uses a date until", func(t *testing.T) {
+		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		dayEnd := day.Add(24 * time.Hour)
+		now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+		got, ok := TruncateRecurrenceKeepingPast([]string{"RRULE:FREQ=DAILY"}, day, dayEnd, now, true)
+		require.True(t, ok)
+		assert.Equal(t, "RRULE:FREQ=DAILY;UNTIL=20261209", got[0])
+	})
+}
+
 func TestBuildExportEvent_CronMapsToRRule(t *testing.T) {
 	start := time.Date(2026, 9, 21, 9, 0, 0, 0, time.UTC)
 	cronExpr := "0 9 * * *"

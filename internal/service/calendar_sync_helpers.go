@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/robfig/cron/v3"
+	rrulelib "github.com/teambition/rrule-go"
 
 	"github.com/boskuv/goreminder/internal/models"
 	"github.com/boskuv/goreminder/pkg/googlecalendar"
@@ -120,6 +121,84 @@ func RRuleToRecurrence(rrule *string) []string {
 		return []string{rule}
 	}
 	return []string{"RRULE:" + rule}
+}
+
+// TruncateRecurrenceKeepingPast bounds a series so instances that have already
+// ended by now stay, and the in-progress instance plus every later one drop off.
+// It does that by replacing COUNT/UNTIL with UNTIL at the last finished start.
+// Other lines (EXDATE, RDATE) are kept.
+//
+// ok is false when the event is not recurring, the rule cannot be parsed, or
+// no instance has finished yet — the caller should delete the whole event.
+func TruncateRecurrenceKeepingPast(recurrence []string, seriesStart, seriesEnd, now time.Time, allDay bool) (truncated []string, ok bool) {
+	ruleBody := RecurrenceToRRule(recurrence)
+	if ruleBody == nil {
+		return nil, false
+	}
+	opt, err := rrulelib.StrToROption(strings.TrimSpace(*ruleBody))
+	if err != nil {
+		return nil, false
+	}
+	seriesStart = seriesStart.UTC()
+	now = now.UTC()
+	if opt.Dtstart.IsZero() {
+		opt.Dtstart = seriesStart
+	}
+	rule, err := rrulelib.NewRRule(*opt)
+	if err != nil {
+		return nil, false
+	}
+
+	duration := seriesEnd.UTC().Sub(seriesStart)
+	if !seriesEnd.After(seriesStart) {
+		duration = 0
+	}
+	// An instance is still current while it has not ended, so the last kept
+	// start is the latest one at or before now-duration.
+	last := rule.Before(now.Add(-duration), true)
+	if last.IsZero() {
+		return nil, false
+	}
+
+	bounded := setRRuleUntil(*ruleBody, last.UTC(), allDay)
+	out := []string{"RRULE:" + bounded}
+	for _, line := range recurrence {
+		upper := strings.ToUpper(strings.TrimSpace(line))
+		if strings.HasPrefix(upper, "RRULE:") || strings.TrimSpace(line) == "" {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out, true
+}
+
+// setRRuleUntil drops COUNT and any previous UNTIL, then appends UNTIL.
+// COUNT and UNTIL cannot both be set. All-day series use a date UNTIL.
+func setRRuleUntil(rule string, until time.Time, allDay bool) string {
+	rule = strings.TrimSpace(rule)
+	if strings.HasPrefix(strings.ToUpper(rule), "RRULE:") {
+		rule = strings.TrimSpace(rule[len("RRULE:"):])
+	}
+	var kept []string
+	for _, part := range strings.Split(rule, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		key, _, _ := strings.Cut(part, "=")
+		switch strings.ToUpper(key) {
+		case "COUNT", "UNTIL":
+			continue
+		default:
+			kept = append(kept, part)
+		}
+	}
+	untilValue := until.UTC().Format("20060102T150405Z")
+	if allDay {
+		untilValue = until.UTC().Format("20060102")
+	}
+	kept = append(kept, "UNTIL="+untilValue)
+	return strings.Join(kept, ";")
 }
 
 // CronExpressionToRRule maps a standard 5-field cron (min hour dom month dow) to an

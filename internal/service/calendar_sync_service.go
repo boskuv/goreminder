@@ -56,13 +56,13 @@ func (NoopImportedTaskScheduler) PublishImportedTaskDelete(context.Context, *mod
 
 // CreateBindingRequest holds parameters for creating a calendar binding.
 type CreateBindingRequest struct {
-	UserID                   int64
-	GoogleCalendarID         string
-	CalendarSummary          *string
-	Direction                models.CalendarBindingDirection
-	GroupID                  *int64
-	MessengerRelatedUserID   *int
-	DeletePolicy             models.CalendarDeletePolicy
+	UserID                 int64
+	GoogleCalendarID       string
+	CalendarSummary        *string
+	Direction              models.CalendarBindingDirection
+	GroupID                *int64
+	MessengerRelatedUserID *int
+	DeletePolicy           models.CalendarDeletePolicy
 }
 
 type googleUserInfo struct {
@@ -72,22 +72,22 @@ type googleUserInfo struct {
 
 // CalendarSyncService orchestrates OAuth, bindings, import sync, and export outbox.
 type CalendarSyncService struct {
-	cfg                 config.GoogleCalendarConfiguration
-	oauthCfg            *oauth2.Config
-	cipher              *tokencrypto.TokenCipher
-	clientFactory       googlecalendar.ClientFactory
-	googleAccounts      repository.GoogleAccountRepository
-	bindings            repository.CalendarBindingRepository
-	syncLinks           repository.TaskSyncLinkRepository
-	outbox              repository.SyncOutboxRepository
-	tasks               repository.TaskRepository
-	users               repository.UserRepository
-	messengers          repository.MessengerRepository
-	taskHistory         repository.TaskHistoryRepository
-	importedScheduler   ImportedTaskScheduler
-	httpClient          *http.Client
-	tracer              trace.Tracer
-	logger              zerolog.Logger
+	cfg               config.GoogleCalendarConfiguration
+	oauthCfg          *oauth2.Config
+	cipher            *tokencrypto.TokenCipher
+	clientFactory     googlecalendar.ClientFactory
+	googleAccounts    repository.GoogleAccountRepository
+	bindings          repository.CalendarBindingRepository
+	syncLinks         repository.TaskSyncLinkRepository
+	outbox            repository.SyncOutboxRepository
+	tasks             repository.TaskRepository
+	users             repository.UserRepository
+	messengers        repository.MessengerRepository
+	taskHistory       repository.TaskHistoryRepository
+	importedScheduler ImportedTaskScheduler
+	httpClient        *http.Client
+	tracer            trace.Tracer
+	logger            zerolog.Logger
 }
 
 // NewCalendarSyncService constructs a CalendarSyncService.
@@ -573,6 +573,15 @@ func (s *CalendarSyncService) upsertImportedEvent(ctx context.Context, binding *
 			if existing, err := s.syncLinks.GetByTaskID(ctx, taskID); err == nil {
 				link = existing
 			} else if errors.Is(err, errs.ErrNotFound) {
+				// A deleted task must not be relinked from the series we just
+				// truncated (or from any leftover export). The event stays in
+				// Google as history and does not become a new task.
+				if _, terr := s.tasks.GetTaskByIDWithoutStatusFilter(ctx, taskID); terr != nil {
+					if errors.Is(terr, errs.ErrNotFound) {
+						return nil
+					}
+					return errors.WithStack(terr)
+				}
 				now := time.Now().UTC()
 				etag := ev.ETag
 				dur := EventDurationSeconds(ev)
@@ -645,6 +654,11 @@ func (s *CalendarSyncService) upsertImportedEvent(ctx context.Context, binding *
 	task, err := s.tasks.GetTaskByIDWithoutStatusFilter(ctx, link.TaskID)
 	if err != nil {
 		if errors.Is(err, errs.ErrNotFound) {
+			// Exported reminders are owned by the API. Once that task is gone,
+			// a Google echo must not create a replacement.
+			if link.Origin == models.TaskSyncLinkOriginExported {
+				return errors.WithStack(s.syncLinks.Delete(ctx, link.ID))
+			}
 			taskID, err := s.tasks.CreateTask(ctx, fields)
 			if err != nil {
 				return errors.WithStack(err)
@@ -1055,9 +1069,9 @@ func (s *CalendarSyncService) ListTaskIDsByProvider(ctx context.Context, userID 
 }
 
 type outboxPayload struct {
-	TaskID    int64 `json:"task_id"`
-	BindingID int64 `json:"binding_id"`
-	LinkID    int64 `json:"link_id"`
+	TaskID    int64  `json:"task_id"`
+	BindingID int64  `json:"binding_id"`
+	LinkID    int64  `json:"link_id"`
 	Action    string `json:"action"`
 }
 
@@ -1246,13 +1260,69 @@ func (s *CalendarSyncService) exportDelete(ctx context.Context, payload outboxPa
 	if err != nil {
 		return err
 	}
-	if err := client.DeleteEvent(ctx, link.GoogleCalendarID, link.GoogleEventID); err != nil {
-		// treat already-deleted as success
-		if !strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "Not Found") {
-			return errors.WithStack(err)
-		}
+	if err := s.deleteOrTruncateGoogleEvent(ctx, client, link.GoogleCalendarID, link.GoogleEventID, time.Now().UTC()); err != nil {
+		return err
 	}
 	return errors.WithStack(s.syncLinks.Delete(ctx, link.ID))
+}
+
+// deleteOrTruncateGoogleEvent removes an exported event from Google.
+// A recurring series that already has a finished instance is not deleted:
+// its RRULE is cut with UNTIL so past instances stay and the current and
+// future ones disappear. A one-shot, or a series that has not started yet,
+// is deleted entirely. A missing event is success.
+func (s *CalendarSyncService) deleteOrTruncateGoogleEvent(ctx context.Context, client googlecalendar.CalendarClient, calendarID, eventID string, now time.Time) error {
+	if eventID == "" || strings.HasPrefix(eventID, "pending-") {
+		return nil
+	}
+	ev, err := client.GetEvent(ctx, calendarID, eventID)
+	if err != nil {
+		if googleEventNotFound(err) {
+			return nil
+		}
+		return errors.WithStack(err)
+	}
+	if ev == nil || len(ev.Recurrence) == 0 {
+		return deleteGoogleEventIgnoringNotFound(ctx, client, calendarID, eventID)
+	}
+	start, err := EventStartTime(*ev)
+	if err != nil {
+		return deleteGoogleEventIgnoringNotFound(ctx, client, calendarID, eventID)
+	}
+	end := start
+	if eventEnd := EventEndTime(*ev); eventEnd != nil {
+		end = *eventEnd
+	}
+	truncated, ok := TruncateRecurrenceKeepingPast(ev.Recurrence, start, end, now, ev.Start.Date != "")
+	if !ok {
+		return deleteGoogleEventIgnoringNotFound(ctx, client, calendarID, eventID)
+	}
+	ev.Recurrence = truncated
+	if _, err := client.PatchEvent(ctx, calendarID, eventID, ev); err != nil {
+		if googleEventNotFound(err) {
+			return nil
+		}
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func deleteGoogleEventIgnoringNotFound(ctx context.Context, client googlecalendar.CalendarClient, calendarID, eventID string) error {
+	if err := client.DeleteEvent(ctx, calendarID, eventID); err != nil {
+		if googleEventNotFound(err) {
+			return nil
+		}
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func googleEventNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "404") || strings.Contains(msg, "Not Found")
 }
 
 // GetTaskExternal returns sync link info for a task.

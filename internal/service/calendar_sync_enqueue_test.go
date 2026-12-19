@@ -18,8 +18,9 @@ import (
 )
 
 type stubSyncLinkRepo struct {
-	link *models.TaskSyncLink
-	err  error
+	link    *models.TaskSyncLink
+	err     error
+	deleted []int64
 }
 
 func (s *stubSyncLinkRepo) Create(context.Context, *models.TaskSyncLink) (int64, error) {
@@ -50,8 +51,11 @@ func (s *stubSyncLinkRepo) ListTaskIDsByProvider(context.Context, int64, string)
 	return nil, nil
 }
 func (s *stubSyncLinkRepo) Update(context.Context, *models.TaskSyncLink) error { return nil }
-func (s *stubSyncLinkRepo) Delete(context.Context, int64) error                 { return nil }
-func (s *stubSyncLinkRepo) SetSyncEnabled(context.Context, int64, bool) error  { return nil }
+func (s *stubSyncLinkRepo) Delete(_ context.Context, id int64) error {
+	s.deleted = append(s.deleted, id)
+	return nil
+}
+func (s *stubSyncLinkRepo) SetSyncEnabled(context.Context, int64, bool) error { return nil }
 
 type stubBindingRepo struct {
 	binding     *models.CalendarBinding
@@ -92,7 +96,7 @@ func (s *stubBindingRepo) Update(_ context.Context, binding *models.CalendarBind
 	}
 	return nil
 }
-func (s *stubBindingRepo) SoftDelete(context.Context, int64) error               { return nil }
+func (s *stubBindingRepo) SoftDelete(context.Context, int64) error { return nil }
 func (s *stubBindingRepo) ListActiveForSync(context.Context) ([]*models.CalendarBinding, error) {
 	return nil, nil
 }
@@ -100,7 +104,7 @@ func (s *stubBindingRepo) ListDueForSync(context.Context, time.Time, int) ([]*mo
 	return nil, nil
 }
 func (s *stubBindingRepo) CountByGroupID(context.Context, int64) (int, error) { return 0, nil }
-func (s *stubBindingRepo) ClearSyncToken(context.Context, int64) error { return nil }
+func (s *stubBindingRepo) ClearSyncToken(context.Context, int64) error        { return nil }
 
 type stubOutboxRepo struct {
 	kinds []string
@@ -133,7 +137,7 @@ func TestEnqueueExport_DeletedAfterSoftDelete_UsesSyncLink(t *testing.T) {
 	bindingID := int64(7)
 	outbox := &stubOutboxRepo{}
 	svc := &CalendarSyncService{
-		tasks:     tasks,
+		tasks: tasks,
 		syncLinks: &stubSyncLinkRepo{link: &models.TaskSyncLink{
 			ID:                11,
 			TaskID:            1585,
@@ -377,4 +381,156 @@ func TestUpsertImportedEvent_ImportedPastOneShotStillDone(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []int64{4023}, scheduler.deleted)
+}
+
+func TestUpsertImportedEvent_DeletedExportIsNotRelinked(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tasks := mock_repository.NewMockTaskRepository(ctrl)
+	tasks.EXPECT().
+		GetTaskByIDWithoutStatusFilter(gomock.Any(), int64(77)).
+		Return(nil, errs.ErrNotFound)
+
+	links := &stubSyncLinkRepo{err: errs.ErrNotFound}
+	svc := &CalendarSyncService{
+		tasks:     tasks,
+		syncLinks: links,
+		logger:    zerolog.Nop(),
+	}
+	start := time.Now().UTC().Add(-24 * time.Hour)
+	err := svc.upsertImportedEvent(context.Background(), &models.CalendarBinding{
+		ID:               1,
+		UserID:           1,
+		GoogleCalendarID: "cal",
+		Direction:        models.CalendarBindingDirectionBoth,
+	}, googlecalendar.Event{
+		ID:         "evt",
+		Summary:    "History",
+		Status:     "confirmed",
+		Start:      googlecalendar.EventDateTime{DateTime: &start},
+		Recurrence: []string{"RRULE:FREQ=DAILY;UNTIL=20261210T090000Z"},
+		ExtendedProperties: map[string]string{
+			googlecalendar.PrivateExtendedPropertyTaskID: "77",
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, links.deleted)
+}
+
+func TestUpsertImportedEvent_DeletedExportDropsLeftoverLink(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tasks := mock_repository.NewMockTaskRepository(ctrl)
+	tasks.EXPECT().
+		GetTaskByIDWithoutStatusFilter(gomock.Any(), int64(77)).
+		Return(nil, errs.ErrNotFound)
+
+	links := &stubSyncLinkRepo{link: &models.TaskSyncLink{
+		ID:               9,
+		TaskID:           77,
+		Origin:           models.TaskSyncLinkOriginExported,
+		GoogleCalendarID: "cal",
+		GoogleEventID:    "evt",
+	}}
+	svc := &CalendarSyncService{
+		tasks:     tasks,
+		syncLinks: links,
+		logger:    zerolog.Nop(),
+	}
+	start := time.Now().UTC().Add(-24 * time.Hour)
+	err := svc.upsertImportedEvent(context.Background(), &models.CalendarBinding{
+		ID:               1,
+		UserID:           1,
+		GoogleCalendarID: "cal",
+		Direction:        models.CalendarBindingDirectionBoth,
+	}, googlecalendar.Event{
+		ID:         "evt",
+		Summary:    "History",
+		Status:     "confirmed",
+		Start:      googlecalendar.EventDateTime{DateTime: &start},
+		Recurrence: []string{"RRULE:FREQ=DAILY;UNTIL=20261210T090000Z"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{9}, links.deleted)
+}
+
+type recordingCalendarClient struct {
+	event   *googlecalendar.Event
+	getErr  error
+	patched *googlecalendar.Event
+	deleted bool
+}
+
+func (c *recordingCalendarClient) ListCalendars(context.Context) ([]googlecalendar.Calendar, error) {
+	return nil, nil
+}
+func (c *recordingCalendarClient) GetCalendar(context.Context, string) (*googlecalendar.Calendar, error) {
+	return nil, nil
+}
+func (c *recordingCalendarClient) ListEvents(context.Context, string, googlecalendar.ListEventsOpts) (*googlecalendar.EventListResult, error) {
+	return nil, nil
+}
+func (c *recordingCalendarClient) GetEvent(context.Context, string, string) (*googlecalendar.Event, error) {
+	if c.getErr != nil {
+		return nil, c.getErr
+	}
+	return c.event, nil
+}
+func (c *recordingCalendarClient) CreateEvent(context.Context, string, *googlecalendar.Event) (*googlecalendar.Event, error) {
+	return nil, nil
+}
+func (c *recordingCalendarClient) PatchEvent(_ context.Context, _, _ string, event *googlecalendar.Event) (*googlecalendar.Event, error) {
+	c.patched = event
+	return event, nil
+}
+func (c *recordingCalendarClient) DeleteEvent(context.Context, string, string) error {
+	c.deleted = true
+	return nil
+}
+
+func TestDeleteOrTruncateGoogleEvent(t *testing.T) {
+	start := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	end := start.Add(30 * time.Minute)
+	svc := &CalendarSyncService{}
+
+	t.Run("past instances stay", func(t *testing.T) {
+		client := &recordingCalendarClient{event: &googlecalendar.Event{
+			ID:         "evt",
+			Summary:    "Standup",
+			Start:      googlecalendar.EventDateTime{DateTime: &start, TimeZone: "UTC"},
+			End:        googlecalendar.EventDateTime{DateTime: &end, TimeZone: "UTC"},
+			Recurrence: []string{"RRULE:FREQ=DAILY"},
+		}}
+		now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+		require.NoError(t, svc.deleteOrTruncateGoogleEvent(context.Background(), client, "cal", "evt", now))
+		assert.False(t, client.deleted)
+		require.NotNil(t, client.patched)
+		assert.Equal(t, "Standup", client.patched.Summary)
+		assert.Equal(t, []string{"RRULE:FREQ=DAILY;UNTIL=20261210T090000Z"}, client.patched.Recurrence)
+	})
+
+	t.Run("series that has not finished is deleted", func(t *testing.T) {
+		future := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+		futureEnd := future.Add(30 * time.Minute)
+		client := &recordingCalendarClient{event: &googlecalendar.Event{
+			ID:         "evt",
+			Summary:    "Standup",
+			Start:      googlecalendar.EventDateTime{DateTime: &future},
+			End:        googlecalendar.EventDateTime{DateTime: &futureEnd},
+			Recurrence: []string{"RRULE:FREQ=DAILY"},
+		}}
+		now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+		require.NoError(t, svc.deleteOrTruncateGoogleEvent(context.Background(), client, "cal", "evt", now))
+		assert.True(t, client.deleted)
+		assert.Nil(t, client.patched)
+	})
+
+	t.Run("one shot is deleted", func(t *testing.T) {
+		client := &recordingCalendarClient{event: &googlecalendar.Event{
+			ID:    "evt",
+			Start: googlecalendar.EventDateTime{DateTime: &start},
+			End:   googlecalendar.EventDateTime{DateTime: &end},
+		}}
+		require.NoError(t, svc.deleteOrTruncateGoogleEvent(context.Background(), client, "cal", "evt", start.Add(48*time.Hour)))
+		assert.True(t, client.deleted)
+		assert.Nil(t, client.patched)
+	})
 }
