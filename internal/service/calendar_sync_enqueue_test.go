@@ -265,10 +265,14 @@ func TestEnqueueExport_LeaveGroupWithOptIn_StillUpserts(t *testing.T) {
 }
 
 type recordingImportedScheduler struct {
-	deleted []int64
+	schedules []*models.Task
+	deleted   []int64
 }
 
-func (s *recordingImportedScheduler) PublishImportedTaskSchedule(context.Context, *models.Task) error {
+func (s *recordingImportedScheduler) PublishImportedTaskSchedule(_ context.Context, task *models.Task) error {
+	if task != nil {
+		s.schedules = append(s.schedules, task)
+	}
 	return nil
 }
 

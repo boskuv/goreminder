@@ -678,10 +678,6 @@ func (s *CalendarSyncService) upsertImportedEvent(ctx context.Context, binding *
 		oldHistoryMap := calendarTaskHistoryMap(&oldSnapshot)
 		oldStatus := task.Status
 
-		scheduleChanged := !task.StartDate.Equal(fields.StartDate) ||
-			!recurrencePtrsEqual(task.RRule, fields.RRule) ||
-			task.Title != fields.Title ||
-			task.Description != fields.Description
 		wasScheduled := task.Status == string(models.TaskStatusScheduled) ||
 			task.Status == string(models.TaskStatusRescheduled) ||
 			task.Status == string(models.TaskStatusPostponed)
@@ -697,7 +693,7 @@ func (s *CalendarSyncService) upsertImportedEvent(ctx context.Context, binding *
 		applyImportedDeliveryChat(task, fields.MessengerRelatedUserID)
 		if !keepOpen {
 			task.StartDate = fields.StartDate
-			task.RRule = fields.RRule
+			applyImportedRecurrence(task, fields.RRule)
 			task.Status = fields.Status
 			if fields.Status == string(models.TaskStatusDone) {
 				task.FinishDate = fields.FinishDate
@@ -705,6 +701,15 @@ func (s *CalendarSyncService) upsertImportedEvent(ctx context.Context, binding *
 				task.FinishDate = nil
 			}
 		}
+
+		// Compared after applying the event: Google echoes an exported cron_expression
+		// back as the RRULE derived from it, and that echo changes neither field, so it
+		// must not republish the worker schedule.
+		scheduleChanged := !task.StartDate.Equal(oldSnapshot.StartDate) ||
+			!recurrencePtrsEqual(task.RRule, oldSnapshot.RRule) ||
+			!recurrencePtrsEqual(task.CronExpression, oldSnapshot.CronExpression) ||
+			task.Title != oldSnapshot.Title ||
+			task.Description != oldSnapshot.Description
 
 		if calendarImportedFieldsChanged(&oldSnapshot, task) {
 			if err := s.tasks.UpdateTask(ctx, task); err != nil {
@@ -718,11 +723,12 @@ func (s *CalendarSyncService) upsertImportedEvent(ctx context.Context, binding *
 				)
 			}
 			// Full snapshot when non-status fields changed, or always as updated companion when only status?
-			// Record updated when title/start/rrule/group/mru/finish/muted-relevant fields changed.
+			// Record updated when title/start/recurrence/group/mru/finish/muted-relevant fields changed.
 			nonStatusChanged := oldSnapshot.Title != task.Title ||
 				oldSnapshot.Description != task.Description ||
 				!oldSnapshot.StartDate.Equal(task.StartDate) ||
 				!recurrencePtrsEqual(oldSnapshot.RRule, task.RRule) ||
+				!recurrencePtrsEqual(oldSnapshot.CronExpression, task.CronExpression) ||
 				(oldSnapshot.GroupID == nil) != (task.GroupID == nil) ||
 				(oldSnapshot.GroupID != nil && task.GroupID != nil && *oldSnapshot.GroupID != *task.GroupID) ||
 				(oldSnapshot.MessengerRelatedUserID == nil) != (task.MessengerRelatedUserID == nil) ||

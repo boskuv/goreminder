@@ -58,6 +58,9 @@ func calendarImportedFieldsChanged(before, after *models.Task) bool {
 	if !recurrencePtrsEqual(before.RRule, after.RRule) {
 		return true
 	}
+	if !recurrencePtrsEqual(before.CronExpression, after.CronExpression) {
+		return true
+	}
 	if before.Status != after.Status {
 		return true
 	}

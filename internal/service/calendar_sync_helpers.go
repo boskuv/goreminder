@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -459,6 +460,120 @@ func applyImportedDeliveryChat(task *models.Task, bindingMRU *int) {
 		return
 	}
 	task.MessengerRelatedUserID = bindingMRU
+}
+
+// applyImportedRecurrence copies a Google RRULE onto an existing task while keeping
+// cron_expression and rrule mutually exclusive.
+//
+// A task created in GoReminder with cron_expression is exported to Google as the
+// RRULE produced by CronExpressionToRRule, and Google echoes that same rule back
+// on every import poll. That echo must not become task.RRule: the row would end
+// up with both recurrence fields, which the domain forbids and the worker rejects
+// ("cron_expression and rrule are mutually exclusive"). When the imported rule
+// differs from the exported derivation (edited in Google, or recurrence removed),
+// Google owns the change and replaces cron_expression.
+func applyImportedRecurrence(task *models.Task, importedRRule *string) {
+	if task == nil {
+		return
+	}
+	if recurrenceFieldSet(task.CronExpression) {
+		derived := CronExpressionToRRule(*task.CronExpression)
+		if sameRRuleDefinition(importedRRule, derived) {
+			return
+		}
+		task.CronExpression = nil
+	}
+	task.RRule = importedRRule
+}
+
+// sameRRuleDefinition reports whether two RRULE bodies define the same recurrence.
+// Formatting Google may introduce on echo is ignored: key order, explicit
+// INTERVAL=1 / WKST=MO, BYDAY order and DTSTART (the event start carries it).
+// Two unset rules are equal; an unset rule never equals a set one.
+func sameRRuleDefinition(a, b *string) bool {
+	setA, setB := recurrenceFieldSet(a), recurrenceFieldSet(b)
+	if !setA || !setB {
+		return setA == setB
+	}
+	canonA, okA := canonicalRRuleDefinition(a)
+	canonB, okB := canonicalRRuleDefinition(b)
+	if !okA || !okB {
+		return false
+	}
+	return canonA == canonB
+}
+
+// canonicalRRuleDefinition renders an RRULE body in a stable form for comparison.
+// Returns false when the rule cannot be parsed.
+func canonicalRRuleDefinition(rule *string) (string, bool) {
+	opt, err := rrulelib.StrToROption(strings.TrimSpace(*rule))
+	if err != nil {
+		return "", false
+	}
+	interval := opt.Interval
+	if interval < 1 {
+		interval = 1
+	}
+	parts := []string{"FREQ=" + opt.Freq.String()}
+	if interval != 1 {
+		parts = append(parts, "INTERVAL="+strconv.Itoa(interval))
+	}
+	if opt.Wkst != rrulelib.MO {
+		parts = append(parts, "WKST="+opt.Wkst.String())
+	}
+	if opt.Count > 0 {
+		parts = append(parts, "COUNT="+strconv.Itoa(opt.Count))
+	}
+	if !opt.Until.IsZero() {
+		parts = append(parts, "UNTIL="+opt.Until.UTC().Format(rrulelib.DateTimeFormat))
+	}
+	parts = append(parts, canonicalIntList("BYMONTH", opt.Bymonth)...)
+	parts = append(parts, canonicalIntList("BYMONTHDAY", opt.Bymonthday)...)
+	parts = append(parts, canonicalIntList("BYYEARDAY", opt.Byyearday)...)
+	parts = append(parts, canonicalIntList("BYWEEKNO", opt.Byweekno)...)
+	parts = append(parts, canonicalIntList("BYSETPOS", opt.Bysetpos)...)
+	parts = append(parts, canonicalIntList("BYEASTER", opt.Byeaster)...)
+	parts = append(parts, canonicalWeekdayList(opt.Byweekday)...)
+	parts = append(parts, canonicalIntList("BYHOUR", opt.Byhour)...)
+	parts = append(parts, canonicalIntList("BYMINUTE", opt.Byminute)...)
+	parts = append(parts, canonicalIntList("BYSECOND", opt.Bysecond)...)
+	return strings.Join(parts, ";"), true
+}
+
+func canonicalIntList(key string, values []int) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	sorted := make([]int, len(values))
+	copy(sorted, values)
+	sort.Ints(sorted)
+	items := make([]string, len(sorted))
+	for i, v := range sorted {
+		items[i] = strconv.Itoa(v)
+	}
+	return []string{key + "=" + strings.Join(items, ",")}
+}
+
+func canonicalWeekdayList(values []rrulelib.Weekday) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	items := make([]string, len(values))
+	for i, wd := range values {
+		items[i] = canonicalWeekday(wd)
+	}
+	sort.Strings(items)
+	return []string{"BYDAY=" + strings.Join(items, ",")}
+}
+
+// canonicalWeekday renders a weekday with its nth prefix; a bare weekday means n=0
+// which RFC 5545 treats the same as +1.
+func canonicalWeekday(wd rrulelib.Weekday) string {
+	s := wd.String()
+	if !strings.HasPrefix(s, "+") && !strings.HasPrefix(s, "-") {
+		return "+1" + s
+	}
+	return s
 }
 
 // ApplyDeletePolicy applies binding delete_policy to an imported task.

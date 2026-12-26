@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - **Calendar bindings**: `calendar_summary` is refreshed from Google CalendarList on each import/both poll and on force sync (including export-only); display-only, does not change `google_calendar_id`.
 
 ### Fixed
+- **Google Calendar echo of an exported `cron_expression`**: import no longer copies the exported RRULE onto a task that already has `cron_expression` (previously both fields were set, and the worker rejected `worker.schedule_task` with `cron_expression and rrule are mutually exclusive`). An echo equal to the exported derivation (formatting-insensitive: key order, `INTERVAL=1`, `WKST=MO`, `BYDAY` order) leaves cron untouched and does not republish the schedule; a rule changed or removed in Google replaces `cron_expression` (cron cleared, worker republished). Same check applied to import history snapshots and change detection.
 - **Docker image version**: the runtime image copies `VERSION` to `/app/VERSION`. When the binary is built without ldflags, `GET /version` and the startup log read that file instead of staying on `dev`.
 
 ## [v0.3.0] - 2026-09-29
